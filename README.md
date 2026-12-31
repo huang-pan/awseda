@@ -2,7 +2,7 @@
 
 **Author:** Huang Pan
 
-Version 1.40 | Last updated: 31 December 2026 | Status: draft for architecture review | Facts checked: 26 December 2026; MAC array, post tape-out, RTL drafting, manufacturing, chip-size, support-pricing, greenfield and manufacturing-cost content 28 December 2026; respin-cost content, shuttle prices, AWS pricing and billing sources, desktop login and dashboard services 29 December 2026 | Reference Region: US West (Oregon), us-west-2
+Version 1.41 | Last updated: 31 December 2026 | Status: draft for architecture review | Facts checked: 26 December 2026; MAC array, post tape-out, RTL drafting, manufacturing, chip-size, support-pricing, greenfield and manufacturing-cost content 28 December 2026; respin-cost content, shuttle prices, AWS pricing and billing sources, desktop login and dashboard services 29 December 2026; MES analytics 31 December 2026 | Reference Region: US West (Oregon), us-west-2
 
 > **Legal disclaimer**
 >
@@ -1513,6 +1513,58 @@ The MES stays the system of record for lots, routes, holds and recipes. AWS adds
 | 5 | Return advice as a review task or hold request. The MES validates and applies it. | API Gateway, Step Functions, SQS | MES owner | Every request has a user, reason and result |
 | 6 | Test link loss, replay and month-end load | Fault Injection Service for the cloud side | MES and operations | No lost or duplicate lot moves |
 
+#### Analytics on MES data
+
+MES data shows where lots wait, why they are held and what they lose. AWS keeps the long history and joins it with tool, metrology and test data. Live dispatch and lot status stay in the MES, so an hourly refresh is enough [A].
+
+Three inputs are needed beyond the lot events in step 1:
+
+- **Tool state changes**, using the six SEMI E10 states and a reason code.
+- **Route data:** step order, standard process time and queue-time limits.
+- **Lot plan:** product, priority and due date.
+
+| Question | Measure | How to calculate it | First action |
+|---|---|---|---|
+| Where do lots wait? | Queue time by step and tool group | Track-in time minus the previous track-out time. This includes transport and holds, so show hold time separately. | Rank the tool groups. Start with the largest. |
+| How far is the line from its best case? | [X-factor](https://www.semi.org/en/blogs/where-fab-cycle-time-really-goes-scheduling-around-the-bottleneck-tools-in-high-mix-wafer-fabs) | Cycle time divided by raw process time. At 4, a lot waits three hours for every hour of processing. | Set a goal for each product |
+| Is work piling up? | WIP by step and age; [WIP turns](https://www.inficon.com/media/11262/download/FabTimeNewsletter1.06.pdf?v=1) | Turns are the moves in a period divided by WIP at its start | Review steps where turns are falling |
+| Which lots risk a queue-time limit? | Lots over, or within 20% of, the limit [A] | Time since track-out, compared with the route limit | Study where limits are missed. Live alarms stay in the MES. |
+| What do holds cost? | Hold hours and count by reason and owner | Release time minus hold time | Fix the most expensive reason first |
+| Where are wafers lost? | Scrap, rework rate and line yield | Wafers scrapped or reworked divided by wafers processed, by step and tool. Line yield is good wafers out divided by wafers started. | Open an engineering review |
+| Is the bottleneck tool losing time? | [E10 state hours and E79 equipment efficiency](https://www.semi.org/en/blogs/where-fab-cycle-time-really-goes-scheduling-around-the-bottleneck-tools-in-high-mix-wafer-fabs) | Hours in each state, by reason. Separate "no product" from "no operator". | Feed the tool, or plan its downtime |
+| Will the lot ship on time? | Forecast finish against due date | Remaining steps multiplied by recent cycle time for each step | Tell planning early |
+| Which tool do bad lots share? | Low-yield rate by tool and chamber | Join genealogy with test results. Compare against lots that used other tools. | Confirm with an experiment (section 12.7) |
+
+Data path: EventBridge sends events to [Firehose](https://docs.aws.amazon.com/eventbridge/latest/userguide/eb-targets.html), which [writes them to Iceberg tables in S3](https://docs.aws.amazon.com/firehose/latest/dev/apache-iceberg-destination.html). Glue builds the tables below every hour. Athena queries them and Quick Sight shows them. This follows AWS's own [MES analytics guidance](https://docs.aws.amazon.com/prescriptive-guidance/latest/mes-on-aws/data-analytics.html), which treats a Redshift data warehouse as optional. Leave Redshift out until Athena is measurably too slow.
+
+| Table | One row for each | Main fields |
+|---|---|---|
+| Raw MES events | Event, never changed | Event ID, type, MES time, arrival time |
+| Lot step history | Lot and step visit. A rework visit gets its own row. | Lot, product, step, visit number, tool, chamber, recipe, queue start, track-in, track-out, hold hours, wafers in and out |
+| Tool state history | Tool and state period | Tool, E10 state, reason, start, end |
+| WIP snapshot | Lot and hour | Lot, step, status, age, priority, due date |
+| Lot genealogy | Parent and child lot | Split, merge, wafer list, time |
+
+| Step | Action | AWS services | Owner | Done when |
+|---|---|---|---|---|
+| 1 | Agree one definition for each measure, including how holds, rework and engineering lots count | Glue Data Catalog | MES owner and industrial engineering | Definitions are signed |
+| 2 | Load events and at least 90 days of MES history | EventBridge, Firehose, S3, Glue | Data engineer | Daily lot moves match the MES |
+| 3 | Build the tables. Remove repeats by event ID and use MES time, not arrival time. | Glue, Athena | Data engineer | A late or repeated event does not change the result |
+| 4 | Compare with the fab's current reports | Athena | Industrial engineering | Cycle time and WIP agree within 1% for 4 weeks [A] |
+| 5 | Publish three dashboards: line flow, bottleneck tools, holds and losses | AWS Quick Sight, Lake Formation | Operations manager | Used in the daily production meeting |
+| 6 | Send a daily exception list: aging lots, repeat holds, falling turns | Lambda, SNS | Operations manager | Each item has an owner |
+| 7 | Forecast finish dates with a model only if the simple method above falls short | SageMaker AI | ML engineer | It beats the simple method on later lots |
+
+Three mistakes to avoid:
+
+- **Reporting only finished lots.** This hides stuck lots. Always show WIP age beside cycle time.
+- **Chasing equipment efficiency on every tool.** A tool that is not the bottleneck should sit idle at times. Use the measure at the bottleneck first.
+- **Treating a shared tool as proof.** Lots that share a tool often share a product, recipe or week too. Compare like with like.
+
+Cost: hourly Glue jobs at 2 DPUs for 5 minutes use about 122 DPU-hours a month [E], within the 300 allowed for the pilot in section 13.2. Section 13 totals do not change. Confirm the job time in the pilot.
+
+A fabless team usually sees only lot status and ship dates from its foundry [A]. It can still track aging lots and on-time delivery. The other measures need the fab's own MES data.
+
 ### 12.6 Shared data foundation
 
 | Step | Action | AWS services | Done when |
@@ -1535,7 +1587,7 @@ The first table lists the techniques and what each may do. The second gives the 
 | Virtual metrology | What would the measurement be for wafers we did not measure? | [Tool traces plus measured wafers](https://www.spiedigitallibrary.org/conference-proceedings-of-spie/12955/1295526/Advanced-process-control-by-machine-learning-based-virtual-metrology-for/10.1117/12.3009796) | SageMaker AI, MLflow for model versions | Choose which wafers to measure |
 | Run-to-run (R2R) control | What setting should the next lot use? | Metrology, recipe, tool state | SageMaker AI for tuning studies. The controller stays on-site. | Engineer approves a change to the on-site controller |
 | Predictive maintenance | Which pump or motor will fail soon? | Vibration, current, temperature | SiteWise anomaly detection or SageMaker AI | Maintenance work order |
-| Equipment effectiveness (OEE) | Where are we losing capacity? | Tool states, counts, scrap | SiteWise metrics, Managed Grafana | Improvement action |
+| Equipment effectiveness (OEE) | Where are we losing capacity? | Tool states, counts, scrap | SiteWise metrics and Managed Grafana for live views. Section 12.5 covers history; use one definition for both. | Improvement action |
 | Scheduling and dispatch | Which lot should run next? | Queue, setup, due date | AWS Batch with a solver | Suggested list to MES dispatch |
 | Yield analysis | Which step or tool explains the loss? | Test, metrology, genealogy | Athena, SageMaker AI | Engineering experiment |
 
@@ -1614,6 +1666,7 @@ AWS publishes two starting points: a [wafer inspection pattern with S3, Lambda a
 | Protocols | Pilot tools connected; records matched from tool to lake | 100%; 99.9% | Less manual data collection |
 | Edge | Data lost in a 72-hour link test | 0 records | No production stop from cloud faults |
 | MES | Traces joined to lot and wafer; duplicate events | 99%; 0 | Faster root-cause analysis |
+| MES analytics | Difference from fab cycle-time and WIP reports; exceptions with an owner | Under 1%; 100% | Shorter cycle time, fewer hold hours, less scrap |
 | Optimization | Advice accepted; false alarms per tool per week | Over 70%; under 2 | Yield, scrap, cycle time, unplanned downtime |
 | Digital twin | Weekly active users; time from alarm to cause | 80% of target users; 30% faster | Shorter repairs |
 | Vision | Recall per critical class; false rejects | 99% or better; under 2% | Fewer escapes, less manual review |
@@ -1626,7 +1679,7 @@ Measure business results against the 90-day baseline. Report no benefit until a 
 |---|---|---|---|
 | 0. Prepare | 4-6 weeks | Data rights, keys, security review, one loss selected | Fab, MES vendor and customer approve data use |
 | 1. Data first | 6-8 weeks | Test, yield and genealogy data; wafer-map classification | Top yield loss is explained by joined data |
-| 2. Connect | 8-12 weeks | 3-5 tools through SECS/GEM and OPC UA; edge gateways; MES events | Link-loss test passes; no effect on the host |
+| 2. Connect | 8-12 weeks | 3-5 tools through SECS/GEM and OPC UA; edge gateways; MES events and first MES dashboards | Link-loss test passes; no effect on the host |
 | 3. Advise | 12-16 weeks | SPC, FDC, predictive maintenance; one vision station; all in shadow mode | Metrics in section 12.10 met for 4 weeks |
 | 4. Scale | 3-6 months | More tools; virtual metrology; level 1-2 digital twin | Benefit confirmed against baseline |
 
@@ -1651,20 +1704,20 @@ The extension uses 35 AWS services, plus 6 that apply only under a stated condit
 | Amazon SQS | Holds events for retry, and hold requests and review tasks | 12.5, 12.9 |
 | AWS Step Functions | Runs approval steps before advice reaches the MES | 12.5, 12.7, 12.9 |
 | AWS Lambda | Runs data rules and connectors | 12.5, 12.7, 12.8 |
-| Amazon SNS | Sends process-control alerts | 12.7 |
+| Amazon SNS | Sends process-control alerts and the daily MES exception list | 12.5, 12.7 |
 | **Data and dashboards** | | |
 | Amazon S3 | Holds the data lake: raw files, traces, images and tables | 12.3 to 12.9 |
 | Amazon Kinesis Data Streams | Streams high-rate sensor traces | 12.3, 12.4 |
-| Amazon Data Firehose | Delivers streamed data to S3 | 12.3 |
+| Amazon Data Firehose | Delivers sensor streams and MES events to S3 | 12.3, 12.5 |
 | AWS Transfer Family | Receives test and yield files from partners | 12.6 |
 | AWS DataSync | Copies files from site storage; use it or Transfer Family for each source | 12.6 |
 | AWS Glue | Keeps the data catalog and schemas, and converts files to tables | 12.3, 12.5, 12.6, 12.7 |
-| AWS Lake Formation | Controls data access by customer, product and class | 12.6 |
+| AWS Lake Formation | Controls data access by customer, product and class | 12.5, 12.6 |
 | Amazon Athena | Runs SQL queries on yield, test and lot-history data | 12.5, 12.6, 12.7, 12.8 |
-| AWS Quick Sight | Yield and process-control dashboards | 12.6, 12.7 |
+| AWS Quick Sight | Yield, process-control and MES dashboards | 12.5, 12.6, 12.7 |
 | Amazon Managed Grafana | Equipment dashboards and digital twin views | 12.6, 12.7, 12.8 |
 | **Models and simulation** | | |
-| Amazon SageMaker AI | Trains and tracks fault, metrology, yield and vision models. Includes MLflow, JumpStart, Pipelines and Model Registry. | 12.4, 12.7, 12.8, 12.9 |
+| Amazon SageMaker AI | Trains and tracks fault, metrology, yield, vision and lot-forecast models. Includes MLflow, JumpStart, Pipelines and Model Registry. | 12.4, 12.5, 12.7, 12.8, 12.9 |
 | AWS Batch | Runs scheduling solvers and what-if simulations | 12.7, 12.8 |
 | Amazon EC2 | Hosts a simulator when AWS Batch does not fit | 12.8 |
 | **Network, security and operations** | | |
@@ -1937,6 +1990,7 @@ The steering group should approve the pilot scope and name one owner each for ve
 | GLS | Gate-level simulation |
 | HLS | High-level synthesis |
 | Interface A | SEMI standards for high-rate equipment data, also called Equipment Data Acquisition |
+| Line yield | Good wafers finished divided by wafers started |
 | MAC | Multiply-accumulate |
 | MES | Manufacturing execution system: tracks lots, routes, holds and recipes |
 | Metal fix | A silicon repair that changes wiring layers only and reuses the transistor layers |
@@ -1961,6 +2015,8 @@ The steering group should approve the pilot scope and name one owner each for ve
 | STDF | Standard Test Data Format |
 | UVM | Universal Verification Methodology |
 | Virtual metrology | Predicting a wafer measurement from tool sensor data |
+| WIP | Work in progress: lots started but not finished |
+| X-factor | Cycle time divided by raw process time |
 
 ### Appendix B. Tool-to-AWS matrix
 
@@ -2155,7 +2211,7 @@ This appendix lists the AWS services the design uses and what each one does. It 
 | Amazon Bedrock Guardrails | Blocks sensitive content and checks that answers match their sources | AI | 10.5 |
 | Amazon Bedrock AgentCore | Runs the log-triage agent and limits which tools it can call | AI | 10.3 |
 | Amazon S3 Vectors | Customer-managed search index, where key or network control must be proven | Alternative, AI | 10.2 |
-| Amazon SageMaker AI | Job-memory prediction, test ranking and custom RTL models. Also fault detection, virtual metrology and vision models. | AI, Mfg | 10.7, 12.7, 12.9 |
+| Amazon SageMaker AI | Job-memory prediction, test ranking and custom RTL models. Also fault detection, virtual metrology, vision and lot-forecast models. | AI, Mfg | 10.7, 12.5, 12.7, 12.9 |
 | AWS Marketplace | Source of ready-made defect-detection models | Alternative, Mfg | 12.9 |
 
 #### E.7 Industrial IoT and digital twin
@@ -2176,14 +2232,14 @@ This appendix lists the AWS services the design uses and what each one does. It 
 | Amazon EventBridge | Routes lot events from the MES | Mfg | 12.5 |
 | Amazon MSK | Carries MES events when volume is too high for EventBridge | Alternative, Mfg | 12.5 |
 | Amazon SQS | Holds events for retry, and hold requests for the MES | Mfg | 12.5 |
-| Amazon SNS | Sends process-control alerts | Mfg | 12.7 |
+| Amazon SNS | Sends process-control alerts and the daily MES exception list | Mfg | 12.5, 12.7 |
 | AWS Step Functions | Runs approval steps before advice reaches the MES | Mfg | 12.5, 12.7 |
 | Amazon Kinesis Data Streams | Streams high-rate sensor traces | Mfg | 12.3 |
-| Amazon Data Firehose | Delivers streamed data to S3 | Mfg | 12.3 |
+| Amazon Data Firehose | Delivers sensor streams and MES events to S3 | Mfg | 12.3, 12.5 |
 | AWS Glue | Data catalog for EDA metrics; schemas and conversion to tables for factory data | Core, Mfg | 7.2, 12.3, 12.6 |
-| AWS Lake Formation | Controls data access by customer, product and class | Mfg | 12.6 |
+| AWS Lake Formation | Controls data access by customer, product and class | Mfg | 12.5, 12.6 |
 | Amazon Athena | SQL queries on job, coverage and billing data, and on yield, test and lot-history data | Core, Mfg | 7.2, 12.6, 12.7 |
-| AWS Quick Sight | Yield and process-control dashboards | Mfg | 12.6, 12.7 |
+| AWS Quick Sight | Yield, process-control and MES dashboards | Mfg | 12.5, 12.6, 12.7 |
 | Amazon RDS | Database for a commercial MES, if that option is chosen | Alternative, Mfg | 12.5 |
 | Amazon Neptune | Lot-history graph, only if Athena queries become too slow | Alternative, Mfg | 12.5 |
 
@@ -2341,6 +2397,11 @@ Start with the Core services only. Add the AI and Mfg groups when their own star
 - [AWS security reference architecture for IoT](https://docs.aws.amazon.com/pdfs/prescriptive-guidance/latest/security-reference-architecture-iot/security-reference-architecture-iot.pdf)
 - [Critical Manufacturing MES on AWS](https://docs.aws.amazon.com/solutions/deploying-critical-manufacturing-mes-on-aws/)
 - [AWS MES guidance, industrial IoT](https://docs.aws.amazon.com/prescriptive-guidance/latest/mes-on-aws/iiot.html)
+- [SEMI on fab cycle time, X-factor, E10 and E79](https://www.semi.org/en/blogs/where-fab-cycle-time-really-goes-scheduling-around-the-bottleneck-tools-in-high-mix-wafer-fabs)
+- [FabTime newsletter on wafer fab performance measures](https://www.inficon.com/media/11262/download/FabTimeNewsletter1.06.pdf?v=1)
+- [EventBridge event bus targets](https://docs.aws.amazon.com/eventbridge/latest/userguide/eb-targets.html)
+- [Firehose delivery to Iceberg tables](https://docs.aws.amazon.com/firehose/latest/dev/apache-iceberg-destination.html)
+- [AWS MES guidance, data and analytics](https://docs.aws.amazon.com/prescriptive-guidance/latest/mes-on-aws/data-analytics.html)
 - [Lake Formation tag-based access](https://docs.aws.amazon.com/lake-formation/latest/dg/tag-based-access-control.html)
 - [Iceberg governance on AWS](https://docs.aws.amazon.com/prescriptive-guidance/latest/apache-iceberg-on-aws/governance.html)
 - [Virtual metrology for advanced process control, SPIE](https://www.spiedigitallibrary.org/conference-proceedings-of-spie/12955/1295526/Advanced-process-control-by-machine-learning-based-virtual-metrology-for/10.1117/12.3009796)
